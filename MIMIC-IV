@@ -1,0 +1,217 @@
+File List:
+1. README.txt (Documentation)
+2. 01_SQL_extract_patients.sql (Patient selection SQL script)
+3. 02_SQL_merge_outcomes.sql (Outcome variables merging SQL script)
+4. 03_R_preprocessing.R (Data preprocessing R script)
+5. 04_R_baseline_analysis.R (Baseline analysis R script - corrected grouping)
+6. 05_R_regression_survival.R (Regression & survival analysis R script)
+
+Content Details:
+
+=== README.txt ===
+=== Code Documentation: Prognostic Study of HICI Index in AECOPD Patients Using MIMIC-IV ===
+
+1. Study Background:
+This study identifies AECOPD patients (ICD-10: J44.1) with ICU admission from MIMIC-IV database, analyzing the association between Hypoxia-Inflammation Coordination Index (HICI) and clinical outcomes.
+
+2. Environment Requirements:
+- SQL: PostgreSQL 14+ (compatible with MIMIC-IV v2.2)
+- R: 4.3.0+, required packages: tidyverse, mice, survival, pROC, tableone, survminer
+
+3. Code Execution Order:
+Step 1: Run SQL scripts to extract and clean data
+Step 2: Run R scripts for statistical analysis and visualization
+
+4. File Descriptions:
+- 01_SQL_extract_patients.sql: Extracts AECOPD patients and baseline demographics
+- 02_SQL_merge_outcomes.sql: Merges outcome variables (length of stay, 28-day mortality)
+- 03_R_preprocessing.R: Data cleaning and HICI index calculation
+- 04_R_baseline_analysis.R: Baseline characteristics (Table 1) - grouped by 28-day mortality
+- 05_R_regression_survival.R: Regression analysis and survival curves
+
+5. Ethical Compliance:
+- Data Source: MIMIC-IV v2.2 (Data Use Agreement signed)
+- CITI Training: Record ID 70173446 (valid until June 2028)
+- Code Availability: Complies with MIMIC database requirements and BMJ reproducibility standards
+
+6. Key Variables:
+- HICI = SIRI (neutrophil×monocyte/lymphocyte) × maximum lactate
+- Outcomes: Primary = 28-day all-cause mortality; Secondary = length of hospital stay
+
+7. Output Files:
+Results are saved in "output/" directory (raw data excluded due to sensitivity)
+
+=== 01_SQL_extract_patients.sql ===
+-- Extract AECOPD patients (ICD-10: J44.1) and first ICU admission records
+WITH aecopd_diagnoses AS (
+    SELECT DISTINCT subject_id, hadm_id
+    FROM mimiciv_hosp.diagnoses_icd
+    WHERE icd_code = 'J44.1'  -- AECOPD diagnostic code
+),
+first_icu_stays AS (
+    SELECT 
+        i.subject_id, i.hadm_id, i.stay_id,
+        i.intime AS icu_intime, i.outtime AS icu_outtime,
+        -- Calculate ICU length of stay (hours)
+        EXTRACT(EPOCH FROM (i.outtime - i.intime))/3600 AS icu_los_hours
+    FROM mimiciv_icu.icustays i
+    JOIN aecopd_diagnoses d ON i.subject_id = d.subject_id AND i.hadm_id = d.hadm_id
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY i.subject_id ORDER BY i.intime) = 1  -- First admission
+    AND icu_los_hours >= 24  -- Exclude stays <24 hours
+)
+-- Extract baseline demographics
+SELECT 
+    s.subject_id, s.hadm_id, s.stay_id,
+    p.gender, 
+    EXTRACT(YEAR FROM s.icu_intime) - p.anchor_age AS age,  -- Calculate actual age
+    p.anchor_year,
+    s.icu_intime, s.icu_outtime, s.icu_los_hours
+INTO temp aecopd_baseline  -- Temporary table for subsequent analysis
+FROM first_icu_stays s
+JOIN mimiciv_hosp.patients p ON s.subject_id = p.subject_id;
+
+=== 02_SQL_merge_outcomes.sql ===
+-- Merge laboratory parameters (lactate, complete blood count)
+WITH lab_data AS (
+    SELECT 
+        subject_id, hadm_id,
+        MAX(CASE WHEN itemid = 50813 THEN valuenum END) AS lactate_max,  -- Maximum lactate
+        MAX(CASE WHEN itemid = 51244 THEN valuenum END) AS neutrophil,   -- Neutrophil count
+        MAX(CASE WHEN itemid = 51256 THEN valuenum END) AS lymphocyte,    -- Lymphocyte count
+        MAX(CASE WHEN itemid = 51265 THEN valuenum END) AS monocyte       -- Monocyte count
+    FROM mimiciv_hosp.labevents
+    WHERE itemid IN (50813, 51244, 51256, 51265)  -- Target parameters
+    GROUP BY subject_id, hadm_id
+),
+-- Define outcome variables (28-day mortality)
+outcomes AS (
+    SELECT 
+        s.subject_id, s.hadm_id,
+        -- 28-day mortality indicator
+        CASE WHEN p.dod <= s.icu_intime + INTERVAL '28 days' THEN 1 ELSE 0 END AS death_28d,
+        -- Total hospital length of stay (days)
+        EXTRACT(EPOCH FROM (h.dischtime - h.admittime))/86400 AS hosp_los_days
+    FROM aecopd_baseline s
+    JOIN mimiciv_hosp.admissions h ON s.hadm_id = h.hadm_id
+    LEFT JOIN mimiciv_hosp.patients p ON s.subject_id = p.subject_id
+)
+-- Merge all data into final analysis table
+SELECT 
+    b.*,
+    l.lactate_max, l.neutrophil, l.lymphocyte, l.monocyte,
+    o.death_28d, o.hosp_los_days
+INTO temp aecopd_final_analysis  -- Final analysis table
+FROM aecopd_baseline b
+LEFT JOIN lab_data l ON b.subject_id = l.subject_id AND b.hadm_id = l.hadm_id
+LEFT JOIN outcomes o ON b.subject_id = o.subject_id AND b.hadm_id = o.hadm_id;
+
+=== 03_R_preprocessing.R ===
+# Data import and preprocessing
+library(tidyverse)
+library(mice)
+
+# Import data from CSV exported from SQL (assumed filename: aecopd_final_analysis.csv)
+data <- read.csv("aecopd_final_analysis.csv", stringsAsFactors = FALSE)
+
+# 1. Missing value handling (laboratory parameters)
+# Check missing proportions
+missing_prop <- colMeans(is.na(data[, c("lactate_max", "neutrophil", "lymphocyte", "monocyte")]))
+print(paste("Missing proportions:", paste(names(missing_prop), round(missing_prop*100, 1), "%", sep="=", collapse="; ")))
+
+# Multiple imputation (5 iterations)
+imp <- mice(data[, c("lactate_max", "neutrophil", "lymphocyte", "monocyte", "age", "gender", "death_28d")],
+            m = 5, method = "pmm", seed = 123)  # Fixed seed for reproducibility
+data_imp <- complete(imp, 1)  # Select first imputed dataset
+
+# 2. Calculate HICI index
+data_imp <- data_imp %>%
+  mutate(
+    # Handle extreme values (clinical reasonable range truncation)
+    lactate_max = pmin(lactate_max, 20),  # Lactate upper limit: 20mmol/L
+    lymphocyte = pmax(lymphocyte, 0.1),   # Lymphocyte lower limit: 0.1×10^9/L
+    # Calculate SIRI (Systemic Inflammatory Response Index)
+    SIRI = (neutrophil * monocyte) / lymphocyte,
+    # Calculate HICI index (log transformation to improve distribution)
+    HICI = SIRI * lactate_max,
+    HICI_log = log1p(HICI),  # log(1+HICI) to avoid zero values
+    # Tertile grouping for HICI
+    HICI_tertile = cut(HICI_log, breaks = quantile(HICI_log, probs = c(0, 1/3, 2/3, 1), na.rm = TRUE),
+                       labels = c("Low", "Medium", "High"))
+  )
+
+# 3. Save preprocessed data
+saveRDS(data_imp, "data_imputed.rds")
+cat("Preprocessing completed. Data saved as data_imputed.rds\n")
+
+=== 04_R_baseline_analysis.R ===
+# Baseline characteristics analysis (Table 1) - grouped by 28-day mortality
+library(tableone)
+library(ggplot2)
+library(survminer)
+
+# Load preprocessed data
+data_imp <- readRDS("data_imputed.rds")
+
+# 1. Define variable lists
+vars <- c("age", "gender", "lactate_max", "neutrophil", "lymphocyte", 
+          "monocyte", "SIRI", "HICI_log", "icu_los_hours", "hosp_los_days")
+catvars <- c("gender")  # Categorical variables
+
+# 2. Generate baseline table grouped by 28-day mortality (corrected grouping)
+table1 <- CreateTableOne(vars = vars, strata = "death_28d", data = data_imp,
+                         factorVars = catvars, test = TRUE)
+print(table1, showAllLevels = TRUE)
+
+# 3. Save baseline table as CSV (for Table 1 in manuscript)
+write.csv(print(table1, quote = FALSE, noSpaces = TRUE), "baseline_table.csv", row.names = FALSE)
+
+# 4. Plot HICI distribution by 28-day mortality status
+ggplot(data_imp, aes(x = HICI_log, fill = factor(death_28d))) +
+  geom_histogram(bins = 30, color = "white", position = "dodge") +
+  scale_fill_discrete(name = "28-day Outcome", labels = c("Survived", "Deceased")) +
+  labs(x = "log(HICI)", y = "Frequency", title = "HICI Distribution by 28-day Mortality") +
+  theme_minimal()
+ggsave("HICI_distribution_by_mortality.png", dpi = 300, width = 8, height = 6)
+
+=== 05_R_regression_survival.R ===
+# Regression and survival analysis
+library(survival)
+library(pROC)
+library(ggplot2)
+library(survminer)
+
+# Load data
+data_imp <- readRDS("data_imputed.rds")
+
+# 1. Multivariable Logistic regression (28-day mortality)
+model_logit <- glm(death_28d ~ HICI_log + age + gender + icu_los_hours,
+                   data = data_imp, family = "binomial")
+summary(model_logit)
+# Extract OR and 95% CI
+logit_results <- exp(cbind(OR = coef(model_logit), confint(model_logit)))
+write.csv(logit_results, "logistic_regression_results.csv")
+
+# 2. ROC curve (predictive value of HICI)
+roc_obj <- roc(data_imp$death_28d, predict(model_logit, type = "response"))
+auc <- auc(roc_obj)
+# Plot ROC curve
+ggroc(roc_obj, color = "blue", size = 1.2) +
+  labs(title = paste0("ROC Curve (AUC = ", round(auc, 3), ")"),
+       x = "1 - Specificity", y = "Sensitivity") +
+  theme_minimal()
+ggsave("ROC_curve.png", dpi = 300, width = 8, height = 6)
+
+# 3. COX proportional hazards model (survival analysis)
+# Follow-up time = hospital length of stay; event = death
+data_imp$time <- data_imp$hosp_los_days
+model_cox <- coxph(Surv(time, death_28d) ~ HICI_tertile + age + gender,
+                   data = data_imp)
+summary(model_cox)
+# Plot survival curves
+surv_plot <- ggsurvplot(
+  survfit(Surv(time, death_28d) ~ HICI_tertile, data = data_imp),
+  xlab = "Hospital Stay (days)", ylab = "Survival Probability",
+  legend = "right", legend.labs = c("Low HICI", "Medium HICI", "High HICI"),
+  pval = TRUE, conf.int = TRUE, palette = "hue"
+)
+ggsave("survival_curve.png", plot = surv_plot, dpi = 300, width = 10, height = 8)
